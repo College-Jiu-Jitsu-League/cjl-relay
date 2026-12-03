@@ -44,6 +44,41 @@ function dropController(ws, now) {
   else setTimeout(() => { if (!controllerOnline(mat)) notifyController(mat); }, CONTROLLER_GRACE_MS);
 }
 const STATE_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes — covers a real refresh/reconnect; anything older is a different session
+// A mat with a bout in progress is kept much longer, so a crashed control panel
+// can be picked up on another computer (or the same one after a restart).
+const LIVE_STATE_TTL_MS = 45 * 60 * 1000;
+
+// ── Crash-proof clock ──────────────────────────────────────────────────────
+// The relay remembers WHEN each running clock will hit 0, on its own clock.
+// Anyone joining later (a rebooted TV, a replacement control panel) gets the
+// time that's actually left — not the time from the last message before a crash.
+function cacheState(ch, msg) {
+  const now = Date.now();
+  const ms = Number(msg.timerMs);
+  const running = msg.timerRunning === true || msg.timerRunning === 'true';
+  const left = isFinite(ms) ? ms : (Number(msg.timerSeconds) || 0) * 1000;
+  const entry = { msg, ts: now, endsAt: running ? now + Math.max(0, left) : null };
+  const sm = Number(msg.stallMs);
+  entry.stallEndsAt = msg.stallSide && isFinite(sm) ? now + Math.max(0, sm) : null;
+  stateCache[ch] = entry;
+}
+function liveState(entry) {
+  const now = Date.now();
+  const m = Object.assign({}, entry.msg);
+  if (entry.endsAt) {
+    const left = Math.max(0, entry.endsAt - now);
+    m.timerMs = left;
+    m.timerSeconds = Math.ceil(left / 1000);
+    if (left <= 0) m.timerRunning = false;
+  }
+  if (entry.stallEndsAt) m.stallMs = Math.max(0, entry.stallEndsAt - now);
+  return m;
+}
+function inProgress(msg) {
+  return !!(msg && msg.boutNum) && (msg.timerRunning === true || msg.timerRunning === 'true' ||
+    Number(msg.pts1) > 0 || Number(msg.pts2) > 0 || (Array.isArray(msg.matchResults) && msg.matchResults.length > 0) ||
+    Number(msg.timerSeconds) < 300);
+}
 
 // =========================================================================
 // BOUT HISTORY — built entirely from real-time 'state' traffic already
@@ -183,6 +218,8 @@ wss.on('connection', (ws) => {
 
     if (msg.type === 'join') {
       const ch = msg.channel || ('mat_' + msg.mat);
+      // A control panel switching mats re-joins: leave the old channel first.
+      if (joinedChannel && joinedChannel !== ch && channels[joinedChannel]) channels[joinedChannel].delete(ws);
       joinedChannel = ch;
       if (!channels[ch]) channels[ch] = new Set();
       channels[ch].add(ws);
@@ -198,8 +235,10 @@ wss.on('connection', (ws) => {
       const cached = stateCache[ch];
       const matOfCh = ch.indexOf('mat_') === 0 ? ch.slice(4) : null;
       if (cached) {
-        if (Date.now() - cached.ts <= STATE_CACHE_TTL_MS || (matOfCh && controllerOnline(matOfCh))) {
-          ws.send(JSON.stringify({ type: 'sync_state', state: cached.msg }));
+        const age = Date.now() - cached.ts;
+        if (age <= STATE_CACHE_TTL_MS || (matOfCh && controllerOnline(matOfCh)) ||
+            (age <= LIVE_STATE_TTL_MS && inProgress(cached.msg))) {
+          ws.send(JSON.stringify({ type: 'sync_state', state: liveState(cached), controllerOnline: !!(matOfCh && controllerOnline(matOfCh)), ageMs: age }));
         } else {
           delete stateCache[ch];
         }
@@ -239,7 +278,7 @@ wss.on('connection', (ws) => {
       upsertBoutHistory(msg);
 
       // Save the state to server memory, tagged with when it arrived
-      stateCache[ch] = { msg, ts: Date.now() };
+      cacheState(ch, msg);
 
       if (!channels[ch]) return;
       const payload = JSON.stringify(msg);
@@ -259,6 +298,16 @@ wss.on('connection', (ws) => {
           client.send(payload);
         }
       });
+
+    } else if (msg.type === 'get_state') {
+      // "Recover this mat": send back the live cached state for a mat, if any.
+      const ch = 'mat_' + msg.mat, cached = stateCache[ch];
+      const m = String(msg.mat);
+      if (cached && Date.now() - cached.ts <= LIVE_STATE_TTL_MS) {
+        ws.send(JSON.stringify({ type: 'sync_state', state: liveState(cached), controllerOnline: controllerOnline(m), ageMs: Date.now() - cached.ts, requested: true }));
+      } else {
+        ws.send(JSON.stringify({ type: 'sync_state', state: null, requested: true, mat: m }));
+      }
 
     } else if (msg.type === 'ping') {
       ws.send(JSON.stringify({ type: 'pong' }));
