@@ -97,6 +97,9 @@ function inProgress(msg) {
 // Same idea as stateCache above: replayed to newly-joined 'bracket' clients so
 // a status page opened mid-tournament isn't blank until the next push.
 let bracketCache = null;
+// Latest public roster list (team → athletes), sent by the control panel on the
+// same 'bracket' channel and replayed to newly-joined status pages.
+let rosterCache = null;
 
 const archivedBouts = [];       // most-recent-first array of completed bouts
 const HISTORY_MAX_ENTRIES = 50; // safety cap so memory can't grow unbounded over a long event
@@ -194,6 +197,7 @@ const server = http.createServer((req, res) => {
     // New tournament: forget the old bracket too, so status pages don't show
     // last event's bracket until the first control panel connects.
     bracketCache = null;
+    rosterCache = null;
     broadcastHistory();
     console.log('Match history and cached bracket cleared via /clear-history (new tournament started).');
     res.writeHead(200, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
@@ -263,6 +267,9 @@ wss.on('connection', (ws) => {
       if (ch === 'bracket' && bracketCache) {
         ws.send(JSON.stringify({ type: 'bracket', data: bracketCache }));
       }
+      if (ch === 'bracket' && rosterCache) {
+        ws.send(JSON.stringify({ type: 'rosters', data: rosterCache }));
+      }
 
     } else if (msg.type === 'controller') {
       // A control panel announcing which mat it runs.
@@ -298,6 +305,13 @@ wss.on('connection', (ws) => {
           client.send(payload);
         }
       });
+
+    } else if (msg.type === 'rosters') {
+      if (Array.isArray(msg.data)) rosterCache = msg.data;
+      const ch = 'bracket';
+      if (!channels[ch]) return;
+      const payload = JSON.stringify({ type: 'rosters', data: rosterCache });
+      channels[ch].forEach(client => { if (client !== ws && client.readyState === 1) client.send(payload); });
 
     } else if (msg.type === 'get_state') {
       // "Recover this mat": send back the live cached state for a mat, if any.
